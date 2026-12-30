@@ -1,0 +1,752 @@
+"""HAS Malayalam masjid salary support dashboard.
+
+Run with: streamlit run gcc_web_app.py
+Keep NotoSansMalayalam-Regular.ttf beside this file for printable PDFs.
+"""
+import base64
+import csv
+import io
+import os
+import re
+from collections import defaultdict
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
+
+import requests
+import streamlit as st
+from fpdf import FPDF
+
+HERE = Path(__file__).resolve().parent
+FONT = HERE / "NotoSansMalayalam-Regular.ttf"
+SHEET_URL = ""
+MONTHLY_MEMBERS = 24
+MONTHLY_AMOUNT = 150
+MONTHS = ("ജനുവരി", "ഫെബ്രുവരി", "മാർച്ച്", "ഏപ്രിൽ", "മേയ്", "ജൂൺ",
+          "ജൂലൈ", "ഓഗസ്റ്റ്", "സെപ്റ്റംബർ", "ഒക്ടോബർ", "നവംബർ", "ഡിസംബർ")
+PAID, PENDING = "നൽകി", "നൽകാനുണ്ട്"
+NAV = ("ഡാഷ്ബോർഡ്", "സംഭാവന പട്ടിക", "സ്വീകർത്താക്കളുടെ കണക്ക്",
+       "വരാനിരിക്കുന്ന ഊഴം", "റിമൈൻഡറുകൾ", "റിപ്പോർട്ടുകൾ")
+REPORTS = ("മാസാന്ത സംഗ്രഹം", "മുഴുവൻ സംഭാവന രജിസ്റ്റർ", "സ്വീകർത്താക്കളുടെ കണക്ക്",
+           "നൽകിയവരുടെ പട്ടിക", "കുടിശ്ശിക പട്ടിക", "വരാനിരിക്കുന്ന ഊഴം")
+
+
+REPORT_ENGLISH = ("Monthly Summary", "Full Contribution Register", "Recipient Accounts",
+                  "Paid Contributions", "Outstanding Contributions", "Upcoming Schedule")
+
+
+def report_label(kind):
+    return f"{kind} ({REPORT_ENGLISH[REPORTS.index(kind)]})"
+
+
+def month_options(records):
+    """Return consecutive months in chronological order, including the current month."""
+    keys = {r["month"] for r in records} | {local_month()}
+    first, last = min(keys), max(keys)
+    year, month = map(int, first.split("-"))
+    result = []
+    while True:
+        key = f"{year:04d}-{month:02d}"
+        result.append(key)
+        if key >= last:
+            return result
+        month += 1
+        if month == 13:
+            year, month = year + 1, 1
+
+
+def local_month():
+    return datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m")
+
+
+def month_label(key):
+    year, month = key.split("-")
+    return f"{MONTHS[int(month) - 1]} {year}"
+
+
+def period_filter(records, key, title="കാലയളവ്"):
+    """Select a calendar year and a month, with a full-year option."""
+    years = sorted({int(r["month"][:4]) for r in records} | {int(local_month()[:4])})
+    current_year, current_month = map(int, local_month().split("-"))
+    st.caption(title)
+    a, b = st.columns(2)
+    year = a.selectbox("വർഷം", years, index=years.index(current_year), key=f"{key}_year")
+    options = [0, *range(1, 13)]
+    default = current_month if year == current_year else 0
+    month = b.selectbox("മാസം", options, index=options.index(default),
+                        format_func=lambda m: "എല്ലാ മാസങ്ങളും" if m == 0 else MONTHS[m-1],
+                        key=f"{key}_month_{year}")
+    start = f"{year:04d}-{month or 1:02d}"
+    end = f"{year:04d}-{month or 12:02d}"
+    label = f"{year} · എല്ലാ മാസങ്ങളും" if not month else month_label(start)
+    return start, end, label
+
+
+def recipient_summary(rows):
+    return grouped(rows, "recipient")
+
+
+def recipient_summary_view(rows):
+    section("സ്വീകർത്താവ് തിരിച്ചുള്ള തുക (Recipient-wise Amounts)")
+    cards = []
+    for recipient, items in recipient_summary(rows).items():
+        paid, pending = totals(items)
+        name = recipient or "സ്വീകർത്താവ് രേഖപ്പെടുത്തിയിട്ടില്ല"
+        cards.append(f'<div class="receipt-line"><b>{escape(name)}</b>'
+                     f'<span>ലഭിച്ചത് · {money(paid)}</span>'
+                     f'<small>നൽകാനുള്ളത് · {money(pending)}</small></div>')
+    html_block('<div class="dashpanel">' + ("".join(cards) or "രേഖകളില്ല.") + '</div>')
+
+
+def nav_label(page):
+    icons = ("dashboard", "receipt_long", "account_balance_wallet", "event_upcoming",
+             "notifications", "summarize")
+    return f":material/{icons[NAV.index(page)]}: {page}"
+
+
+def money(value):
+    # Indian digit grouping, with paise when present.
+    value = round(float(value or 0), 2)
+    sign = "-" if value < 0 else ""
+    whole, fraction = f"{abs(value):.2f}".split(".")
+    tail, head = whole[-3:], whole[:-3]
+    groups = []
+    while head:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return sign + "₹" + ",".join(groups + [tail]) + (("." + fraction) if fraction != "00" else "")
+
+
+def parse_amount(value):
+    try:
+        return float(re.sub(r"[^\d.\-]", "", str(value or "")) or 0)
+    except ValueError:
+        return 0.0
+
+
+def month_key(value):
+    for fmt in ("%b-%y", "%b-%Y", "%B %Y", "%b %Y", "%Y-%m", "%Y-%m-%d",
+                "%m/%Y", "%d/%m/%Y", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(value.strip(), fmt).strftime("%Y-%m")
+        except ValueError:
+            pass
+    return ""
+
+
+def normalize_sheet(content):
+    rows = list(csv.reader(io.StringIO(content)))
+    aliases = {
+        "month": {"month", "monthyear", "period"},
+        "name": {"contributor", "name", "namemalayalam", "payer", "member"},
+        "amount": {"amount", "contribution"},
+        "status": {"status", "paymentstatus"},
+        "date": {"paymentdate", "paiddate", "datepaid", "date", "transactiondate"},
+        "recipient": {"recipient", "paidto", "receivedby", "collector", "collectedby", "recipientname"},
+        "phone": {"phone", "phonenumber", "phoneno", "mobile", "mobilenumber", "mobileno",
+                  "whatsapp", "whatsappnumber", "contact", "contactnumber"},
+        "reference": {"reference", "paymentreference", "transactionreference", "referenceid",
+                      "transactionid", "refno", "paymentref", "receiptno", "receipt"},
+    }
+    for i, row in enumerate(rows[:50]):
+        names = [re.sub(r"[^a-z0-9]", "", cell.lower()) for cell in row]
+        cols = {key: next((j for j, name in enumerate(names) if name in options), -1)
+                for key, options in aliases.items()}
+        if cols["month"] >= 0 and cols["name"] >= 0:
+            break
+    else:
+        raise ValueError("മാസവും പേരും രേഖപ്പെടുത്തിയ കോളങ്ങൾ കണ്ടെത്താനായില്ല.")
+    result, active_month = [], ""
+    for row in rows[i + 1:]:
+        def cell(key):
+            index = cols[key]
+            return row[index].strip() if 0 <= index < len(row) else ""
+        if cell("month"):
+            active_month = month_key(cell("month"))
+        name, status = cell("name"), cell("status").upper()
+        if not active_month or not name or name.lower().startswith(("total", "grand total")):
+            continue
+        if cols["status"] >= 0 and status not in {"PAID", "PENDING", "UNPAID", "NOT PAID"}:
+            continue
+        paid = status == "PAID" if cols["status"] >= 0 else bool(cell("date"))
+        result.append({"month": active_month, "name": name, "amount": MONTHLY_AMOUNT,
+                       "paid": paid, "recipient": cell("recipient"),
+                       "date": cell("date") if paid else "", "reference": cell("reference"),
+                       "phone": cell("phone")})
+    if not result:
+        raise ValueError("സംഭാവന രേഖകൾ കണ്ടെത്താനായില്ല.")
+    return result
+
+
+@st.cache_data(ttl=55, show_spinner="ഷീറ്റിലെ വിവരങ്ങൾ പുതുക്കുന്നു…")
+def fetch_records(url):
+    response = requests.get(url, timeout=20, headers={"Cache-Control": "no-cache"})
+    response.raise_for_status()
+    content = response.content.decode("utf-8-sig")
+    if "<html" in content[:500].lower():
+        raise ValueError("ഷീറ്റിൽനിന്ന് CSV വിവരങ്ങൾ ലഭിച്ചില്ല.")
+    return normalize_sheet(content)
+
+
+def totals(rows):
+    received = sum(r["amount"] for r in rows if r["paid"])
+    pending = sum(r["amount"] for r in rows if not r["paid"])
+    return received, pending
+
+
+def grouped(rows, key):
+    groups = defaultdict(list)
+    for row in rows:
+        groups[row[key]].append(row)
+    return dict(sorted(groups.items()))
+
+
+def whatsapp_number(value):
+    raw = str(value or "").strip()
+    if re.fullmatch(r"\d+\.0", raw):
+        raw = raw[:-2]
+    digits = re.sub(r"[^0-9]", "", raw)
+    if digits.startswith("00"):
+        digits = digits[2:]
+    elif len(digits) == 10 and not raw.startswith("+"):
+        digits = os.getenv("GCC_DEFAULT_COUNTRY_CODE", "91").strip("+ ") + digits
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = os.getenv("GCC_DEFAULT_COUNTRY_CODE", "91").strip("+ ") + digits[1:]
+    return digits if re.fullmatch(r"[1-9][0-9]{7,14}", digits) else ""
+
+
+def reminder_text(row):
+    return (f'السلام عليكم ورحمة الله وبركاته 🌿\n\n'
+            f'പ്രിയ {row["name"]}, സുഖമായിരിക്കുമെന്ന് കരുതുന്നു. 🤲\n'
+            f'{month_label(row["month"])} മാസത്തെ ജിസിസി സപ്പോർട്ട് ലിസ്റ്റിൽ '
+            f'താങ്കളുടെ സംഭാവനയായ {money(row["amount"])} നൽകേണ്ട സമയമായിരിക്കുന്നു. '
+            f'സൗകര്യപ്രദമായപ്പോൾ നൽകണമെന്ന് സ്നേഹപൂർവം ഓർമ്മിപ്പിക്കുന്നു.\n\n'
+            f'അല്ലാഹു താങ്കളുടെ സഹായം സ്വീകരിക്കട്ടെ. ജസാകല്ലാഹു ഖൈറൻ. 🌙\nHAS')
+
+
+def whatsapp_link(number, row):
+    return "https://wa.me/" + number + "?" + urlencode({"text": reminder_text(row)})
+
+
+def make_pdf(kind, rows, filters):
+    """Create a paginated Malayalam report with repeatable column headings."""
+    from fpdf.enums import MethodReturnValue
+
+    class ReportPDF(FPDF):
+        def header(self):
+            self.set_fill_color(24, 44, 82)
+            self.rect(16, 10, 178, 32, style="F")
+            self.set_fill_color(189, 145, 73)
+            self.rect(16, 41, 178, 1, style="F")
+            # Geometric mosque emblem, drawn as vectors for crisp printing.
+            self.set_draw_color(240, 201, 137)
+            self.set_line_width(0.5)
+            self.rect(20, 16, 14, 19)
+            for x1, y1, x2, y2 in (
+                (22,31,32,31),(23,31,23,25),(31,31,31,25),
+                (23,25,25,22),(25,22,27,20),(27,20,29,22),(29,22,31,25),
+                (27,20,27,18),(26,31,26,28),(26,28,28,28),(28,28,28,31)):
+                self.line(x1,y1,x2,y2)
+            self.set_text_color(255, 255, 255)
+            self.set_font("NotoML", size=12)
+            self.set_xy(38, 13)
+            self.cell(152, 9, "HAS · ജിസിസി സപ്പോർട്ട് ലിസ്റ്റ്")
+            self.set_font("NotoML", size=8)
+            self.set_xy(38, 24)
+            self.multi_cell(152, 5, report_label(kind))
+            self.set_y(46)
+
+        def footer(self):
+            self.set_y(-15)
+            self.set_draw_color(205, 216, 233)
+            self.line(16, self.get_y(), 194, self.get_y())
+            self.set_font("NotoML", size=8)
+            self.set_text_color(65, 85, 120)
+            self.cell(0, 8, f"HAS · പേജ് (Page) {self.page_no()}", align="C")
+
+    pdf = ReportPDF()
+    pdf.set_margins(16, 10, 16)
+    pdf.set_auto_page_break(True, margin=19)
+    pdf.add_font("NotoML", fname=str(FONT))
+    pdf.set_text_shaping(True)
+    pdf.add_page()
+    pdf.set_font("NotoML", size=9)
+    pdf.set_text_color(65, 85, 120)
+    for line in filters:
+        pdf.set_x(16)
+        pdf.multi_cell(178, 5.5, line)
+    received, pending = totals(rows)
+    pdf.ln(2)
+    pdf.set_fill_color(233, 239, 251)
+    pdf.set_text_color(24, 44, 82)
+    pdf.set_font("NotoML", size=10)
+    pdf.set_x(16)
+    pdf.multi_cell(178, 8, f"രേഖകൾ {len(rows)}   ·   ലഭിച്ചത് {money(received)}   ·   നൽകാനുള്ളത് {money(pending)}", fill=True)
+    pdf.ln(4)
+    pdf.set_auto_page_break(False)
+    widths = (43, 25, 23, 43, 44)
+    labels = ("വ്യക്തി / മാസം\nPerson / Month", "തുക\nAmount", "നില\nStatus",
+              "സ്വീകർത്താവ്\nRecipient", "തീയതി / റഫറൻസ്\nDate / Ref.")
+
+    def column_header():
+        y = pdf.get_y()
+        pdf.set_fill_color(38, 63, 112)
+        pdf.rect(16, y, 178, 12, style="F")
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("NotoML", size=7)
+        x = 16
+        for w, label in zip(widths, labels):
+            pdf.set_xy(x + 2, y + 1)
+            pdf.multi_cell(w - 4, 4.5, label)
+            x += w
+        pdf.set_xy(16, y + 12)
+
+    def new_page():
+        pdf.add_page()
+        column_header()
+
+    def group_heading(label, items):
+        if pdf.get_y() > 240:
+            pdf.add_page()
+        a, b = totals(items)
+        pdf.set_text_color(24, 44, 82)
+        pdf.set_fill_color(233, 239, 251)
+        pdf.set_font("NotoML", size=10)
+        pdf.set_x(16)
+        pdf.multi_cell(178, 7, label, fill=True)
+        pdf.set_font("NotoML", size=8)
+        pdf.set_text_color(65, 85, 120)
+        pdf.set_x(16)
+        pdf.multi_cell(178, 6, f"ലഭിച്ചത് {money(a)} · നൽകാനുള്ളത് {money(b)}")
+        pdf.ln(2)
+        column_header()
+
+    def entry(r, index):
+        details = "തീയതി · " + (r["date"] or "രേഖപ്പെടുത്തിയിട്ടില്ല")
+        if r["reference"]:
+            details += "\nറഫറൻസ് · " + r["reference"]
+        values = (r["name"] + "\n" + month_label(r["month"]), money(r["amount"]),
+                  PAID if r["paid"] else PENDING,
+                  r["recipient"] or "രേഖപ്പെടുത്തിയിട്ടില്ല", details)
+        pdf.set_font("NotoML", size=8.5)
+        heights = []
+        for w, value in zip(widths, values):
+            pdf.set_xy(18, 45)
+            heights.append(pdf.multi_cell(w - 4, 5, value, dry_run=True, output=MethodReturnValue.HEIGHT))
+        height = max(heights) + 4
+        # Restore the row position after measuring text.
+        y = row_y[0]
+        if y + height > 275:
+            new_page()
+            y = pdf.get_y()
+        pdf.set_fill_color(*( (245, 248, 253) if index % 2 == 0 else (255, 255, 255) ))
+        pdf.rect(16, y, 178, height, style="F")
+        x = 16
+        for col, (w, value) in enumerate(zip(widths, values)):
+            pdf.set_text_color(*( (35, 104, 78) if col == 2 and r["paid"] else
+                                  (136, 85, 35) if col == 2 else (32, 50, 82) ))
+            pdf.set_xy(x + 2, y + 2)
+            pdf.multi_cell(w - 4, 5, value)
+            x += w
+        pdf.set_draw_color(220, 228, 240)
+        pdf.line(16, y + height, 194, y + height)
+        pdf.set_xy(16, y + height)
+        row_y[0] = pdf.get_y()
+
+    def entries(items):
+        for i, item in enumerate(items):
+            row_y[0] = pdf.get_y()
+            entry(item, i)
+
+    row_y = [pdf.get_y()]
+    def recipient_totals():
+        if pdf.get_y() > 225:
+            pdf.add_page()
+        pdf.set_font("NotoML", size=10)
+        pdf.set_text_color(24, 44, 82)
+        pdf.set_x(16)
+        pdf.multi_cell(178, 7, "സ്വീകർത്താവ് തിരിച്ചുള്ള തുക (Recipient-wise Amounts)", fill=False)
+        for recipient, items in recipient_summary(rows).items():
+            if pdf.get_y() > 253:
+                pdf.add_page()
+                pdf.set_font("NotoML", size=10)
+                pdf.set_text_color(24, 44, 82)
+                pdf.set_x(16)
+                pdf.multi_cell(178, 7, "സ്വീകർത്താവ് തിരിച്ചുള്ള തുക (Recipient-wise Amounts)")
+            paid, pending = totals(items)
+            name = recipient or "സ്വീകർത്താവ് രേഖപ്പെടുത്തിയിട്ടില്ല"
+            pdf.set_font("NotoML", size=9)
+            pdf.set_text_color(32, 50, 82)
+            pdf.set_x(16)
+            pdf.multi_cell(178, 6, f"{name}  ·  ലഭിച്ചത് {money(paid)}  ·  നൽകാനുള്ളത് {money(pending)}")
+        pdf.ln(4)
+        pdf.set_font("NotoML", size=10)
+        pdf.set_text_color(24, 44, 82)
+        pdf.set_x(16)
+        pdf.multi_cell(178, 7, "വിശദമായ രജിസ്റ്റർ (Detailed Register)")
+        pdf.ln(1)
+
+    recipient_totals()
+    if kind == REPORTS[0]:
+        for month, items in grouped(rows, "month").items():
+            group_heading(month_label(month) + " (" + datetime.strptime(month, "%Y-%m").strftime("%B %Y") + ")", items)
+            entries(sorted(items, key=lambda r: r["name"]))
+            pdf.ln(4)
+    elif kind == REPORTS[2]:
+        for recipient, items in grouped(rows, "recipient").items():
+            group_heading("സ്വീകർത്താവ് (Recipient) · " + (recipient or "രേഖപ്പെടുത്തിയിട്ടില്ല"), items)
+            entries(items)
+            pdf.ln(4)
+    else:
+        column_header()
+        entries(sorted(rows, key=lambda r: (r["month"], r["name"])))
+    return bytes(pdf.output())
+
+
+THEME_CSS = '@font-face {\n  font-family: HASMalayalam;\n  src: url(data:font/ttf;base64,FONT_DATA) format("truetype");\n  font-display: swap;\n}\n:root {\n  --navy:#18524c;\n  --blue:#31a599;\n  --blue-soft:#e9fbf9;\n  --ink:#20524d;\n  --muted:#588480;\n  --paper:#fff;\n  --canvas:#f3fbfa;\n  --line:#dcf0ee;\n  --copper:#a86d32;\n  --copper-soft:#fff1df;\n}\n[data-testid="stAppViewContainer"] {background:var(--canvas);color:var(--ink)}\nheader[data-testid="stHeader"] {height:0;min-height:0;overflow:hidden;background:transparent}\n[data-testid="stMainBlockContainer"],.block-container {\n  max-width:1420px!important;\n  padding:1rem clamp(1rem,3vw,2.75rem) 2rem!important;\n}\n[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"],\n.block-container > [data-testid="stVerticalBlock"] {gap:.8rem}\n[data-testid="stWidgetLabel"] p,[data-testid="stMarkdownContainer"] p,\n[data-testid="stSelectbox"] label,button p {\n  font-family:HASMalayalam,"Noto Sans Malayalam","Nirmala UI",sans-serif;\n}\n.masthead {\n  position:relative;overflow:hidden;display:flex;align-items:center;gap:17px;\n  border-radius:19px;padding:20px 24px;color:white;\n  background:linear-gradient(112deg,#174c47 0%,#227068 66%,#319187 100%);\n  border:1px solid #41847d;box-shadow:0 7px 22px #17284c20;\n}\n.masthead .pattern {\n  position:absolute;right:0;top:0;width:35%;height:100%;opacity:.34;pointer-events:none;\n}\n.masthead::after {\n  content:"";position:absolute;right:0;top:0;bottom:0;width:34%;pointer-events:none;\n  background-image:url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'64\' height=\'64\' viewBox=\'0 0 64 64\'%3E%3Cg fill=\'none\' stroke=\'%23eac489\' stroke-width=\'1\'%3E%3Cpath d=\'M32 3 39 20 57 7 44 25 61 32 44 39 57 57 39 44 32 61 25 44 7 57 20 39 3 32 20 25 7 7 25 20Z\'/%3E%3Cpath d=\'M0 0 32 3 64 0 61 32 64 64 32 61 0 64 3 32Z\'/%3E%3C/g%3E%3C/svg%3E");\n  background-size:64px 64px;opacity:.24;mask-image:linear-gradient(to right,transparent,#000 55%);\n}\n.emblem {\n  position:relative;flex:none;width:61px;height:61px;display:grid;place-items:center;\n  color:#f5d49b;background:#246760;border:1px solid #d3a65d;\n  clip-path:polygon(50% 0,65% 10%,82% 9%,91% 27%,100% 40%,93% 56%,94% 74%,78% 84%,68% 98%,50% 94%,32% 98%,22% 84%,6% 74%,7% 56%,0 40%,10% 27%,18% 9%,36% 10%);\n  font:700 40px/1 "Traditional Arabic",serif;\n}\n.mastcopy {position:relative;min-width:0}\n.mastcopy .kicker {font:700 12px/1.6 HASMalayalam,"Nirmala UI",sans-serif;color:#f1cf94}\n.mastcopy h1 {\n  font:700 clamp(23px,3vw,36px)/1.5 HASMalayalam,"Nirmala UI",sans-serif;\n  color:white;margin:0;padding:0;\n}\n.mastcopy p {font:13px/1.7 HASMalayalam,"Nirmala UI",sans-serif;color:#dbf7f4;margin:0}\n.sectiontitle {\n  font:700 clamp(19px,2.1vw,27px)/1.55 HASMalayalam,"Nirmala UI",sans-serif;\n  color:var(--navy);margin:6px 0 1px;\n}\n.muted {font:13px/1.65 HASMalayalam,"Noto Sans Malayalam","Nirmala UI",sans-serif;color:var(--muted)}\n.statsgrid {\n  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;\n}\n.stat,.rcard,.box,.roster,.nextcard {\n  background:var(--paper);border:1px solid var(--line);border-radius:15px;\n  box-shadow:0 3px 12px #182c520a;min-width:0;\n}\n.stat {\n  position:relative;overflow:hidden;padding:16px 15px 13px;\n  border-top:3px solid var(--blue);transition:box-shadow .18s,transform .18s;\n}\n.stat,.rcard {position:relative;overflow:hidden}\n.stat-head {display:flex;align-items:flex-start;justify-content:space-between;gap:7px}\n.tile-emblem {\n  flex:none;width:34px;height:34px;display:inline-grid;place-items:center;\n  background:#e9fbf9;color:#31a599;\n  clip-path:polygon(50% 0,65% 10%,83% 8%,91% 27%,100% 40%,93% 57%,94% 75%,78% 86%,66% 100%,50% 93%,34% 100%,22% 86%,6% 75%,7% 57%,0 40%,9% 27%,17% 8%,35% 10%);\n}\n.tile-emblem svg {width:19px;height:19px}\n.tile-emblem:before {\n  content:"";display:block;width:19px;height:19px;background:currentColor;\n  -webkit-mask:var(--emblem) center/contain no-repeat;\n  mask:var(--emblem) center/contain no-repeat;\n}\n.gold .tile-emblem {background:#fff0d8;color:#925b20}\n.sectiontitle {display:flex;align-items:center;gap:9px}\n.sectiontitle .tile-emblem {width:25px;height:25px;background:#fff1df;color:#a86d32}\n.sectiontitle .tile-emblem svg {width:15px;height:15px}\n.sectiontitle .tile-emblem:before {width:15px;height:15px}\n.stat:after,.rcard:after {\n  content:"";position:absolute;right:-16px;bottom:-19px;width:57px;height:57px;pointer-events:none;\n  background:url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' viewBox=\'0 0 64 64\'%3E%3Cpath fill=\'none\' stroke=\'%23b58a4f\' stroke-width=\'1.2\' d=\'M32 2 39 20 57 7 44 25 61 32 44 39 57 57 39 44 32 62 25 44 7 57 20 39 2 32 20 25 7 7 25 20Z\'/%3E%3C/svg%3E") center/contain;\n  opacity:.23;\n}\n.stat:nth-child(2){border-top-color:#278575}\n.stat.gold {border-top-color:#bd813c;background:#fffaf3}\n.stat:nth-child(4){border-top-color:#71b0aa}\n.stat:hover,.rcard:hover {box-shadow:0 8px 20px #182c5218;transform:translateY(-2px)}\n.label {\n  font:600 13px/1.65 HASMalayalam,"Nirmala UI",sans-serif;color:var(--muted);\n}\n.value {\n  font:700 clamp(24px,2.8vw,37px)/1.3 HASMalayalam,"Nirmala UI",sans-serif;\n  color:var(--navy);letter-spacing:-.035em;margin:5px 0;overflow-wrap:anywhere;\n}\n.stat.gold .value {color:#94571f}\n.rcard {padding:17px;transition:box-shadow .18s,transform .18s}\n.rcard .value {font-size:clamp(22px,2.4vw,32px);color:var(--blue)}\n.recipientgrid,.nextgrid {\n  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;\n}\n.rcard .person {border-top:1px solid var(--line);padding:9px 0;font:13px/1.7 HASMalayalam,"Nirmala UI",sans-serif}\n.box {padding:14px}\n.dashgrid {\n  display:grid;grid-template-columns:minmax(0,1.65fr) minmax(230px,1fr);\n  gap:14px;align-items:start;\n}\n.dashpanel {\n  background:var(--paper);border:1px solid var(--line);border-radius:15px;\n  padding:16px;box-shadow:0 3px 12px #182c520a;min-width:0;\n}\n.dashpanel h2 {\n  font:700 18px/1.6 HASMalayalam,"Nirmala UI",sans-serif;\n  color:var(--navy);margin:0 0 8px;\n}\n.donutrow {display:flex;align-items:center;gap:15px;flex-wrap:wrap}\n.donut {\n  width:100px;height:100px;border-radius:50%;display:grid;place-items:center;flex:none;\n}\n.donutinside {\n  width:75px;height:75px;border-radius:50%;background:white;display:grid;place-items:center;\n  font:700 23px/1 HASMalayalam,"Nirmala UI",sans-serif;color:var(--navy);\n}\n.legendline {\n  display:flex;align-items:center;gap:8px;padding:5px 0;\n  font:13px/1.6 HASMalayalam,"Nirmala UI",sans-serif;color:var(--muted);\n}\n.legenddot {width:10px;height:10px;display:inline-block;border-radius:50%;background:#31a599}\n.legenddot.wait {background:#d59b53}\n.progress {height:9px;overflow:hidden;border-radius:20px;background:#e4f5f3;margin:8px 0 2px}\n.progress i {display:block;height:100%;border-radius:20px;background:linear-gradient(90deg,#31a599,#65bbb2)}\n.nextcard {padding:13px 15px;border-left:3px solid #69c5bc;background:#f9fffe}\n.schedule-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}\n.schedule-card,.reminder-card {\n  position:relative;background:#fff;border:1px solid var(--line);border-radius:15px;\n  padding:14px 16px;box-shadow:0 3px 12px #182c520a;min-width:0;\n}\n.schedule-card {border-top:3px solid #bd813c}\n.schedule-head {display:flex;align-items:center;gap:9px;color:var(--navy);font-weight:700}\n.schedule-person {\n  display:flex;align-items:baseline;justify-content:space-between;gap:8px;\n  padding:8px 0;border-bottom:1px solid var(--line);font-size:13px;overflow-wrap:anywhere;\n}\n.schedule-person span,.schedule-total {color:var(--muted);white-space:nowrap}\n.schedule-total {font-size:12px;padding-top:8px}\n.reminder-card {border-left:3px solid var(--copper)}\n.reminder-card p {margin:8px 0 0;font:14px/1.8 HASMalayalam,"Nirmala UI",sans-serif;color:var(--ink)}\n.roster {padding:8px 16px}\n.rosterrow {\n  display:flex;align-items:center;gap:11px;padding:11px 0;\n  border-bottom:1px solid var(--line);\n}\n.rosterrow:last-child {border-bottom:0}\n.initial {\n  width:37px;height:37px;border-radius:12px;background:var(--blue-soft);color:var(--blue);\n  display:grid;place-items:center;flex:none;font:700 18px/1 HASMalayalam,"Nirmala UI",sans-serif;\n}\n.rostername {flex:1;min-width:0;overflow-wrap:anywhere;font:700 14px/1.6 HASMalayalam,"Nirmala UI",sans-serif}\n.tag {\n  display:inline-block;border-radius:20px;padding:4px 9px;font:600 11px/1.6 HASMalayalam,"Nirmala UI",sans-serif;\n  background:#e4f3ee;color:#23684e;white-space:nowrap;\n}\n.tag.wait {background:var(--copper-soft);color:#885523}\n[data-testid="stSelectbox"] [data-baseweb="select"] > div,\n[data-testid="stMultiSelect"] [data-baseweb="select"] > div,\n[data-testid="stTextInput"] input {\n  border-radius:11px!important;background:#fff!important;border-color:var(--line)!important;\n}\n[data-testid="stDownloadButton"] button {\n  border-radius:11px;background:var(--blue);color:#fff;border:1px solid var(--blue);\n}\n[data-testid="stDownloadButton"] button:hover {background:var(--navy);color:white}\n[data-testid="stDataFrame"],[data-testid="stExpander"] {border-radius:12px;overflow:hidden}\n.st-key-has_top_menu {\n  background:#fff;border:1px solid var(--line);border-radius:15px;\n  padding:5px 7px;box-shadow:0 3px 12px #182c520a;\n}\n.st-key-has_top_menu button {\n  border:1px solid transparent!important;border-radius:9px!important;\n  background:transparent!important;color:var(--ink)!important;\n  font-family:HASMalayalam,"Noto Sans Malayalam","Nirmala UI",sans-serif!important;\n  white-space:nowrap;min-height:36px;transition:background .18s,color .18s;\n}\n.st-key-has_top_menu button:hover {background:var(--blue-soft)!important;color:var(--blue)!important}\n.st-key-has_top_menu button[aria-pressed="true"],\n.st-key-has_top_menu button[aria-checked="true"],\n.st-key-has_top_menu button[data-selected="true"],\n.st-key-has_top_menu button[kind="pillsActive"],\n.st-key-has_top_menu button[data-testid="stBaseButton-pillsActive"] {\n  background:var(--navy)!important;color:white!important;border-color:var(--navy)!important;\n}\n.st-key-has_top_menu button[aria-checked="true"] p,\n.st-key-has_top_menu button[aria-checked="true"] [data-testid="stIconMaterial"] {color:#fff!important}\n.ledger-frame {\n  border:1px solid var(--line);border-radius:15px;overflow:hidden;\n  background:var(--paper);box-shadow:0 3px 12px #182c520a;\n}\n.ledger {\n  width:100%;border-collapse:collapse;font:14px/1.65 HASMalayalam,"Nirmala UI",sans-serif;\n  color:var(--ink);table-layout:auto;\n}\n.ledger th {\n  text-align:left;padding:11px 13px;background:var(--navy);color:#fff;\n  font-size:12px;font-weight:600;vertical-align:middle;\n}\n.ledger td {padding:10px 13px;border-top:1px solid var(--line);vertical-align:middle;overflow-wrap:anywhere}\n.ledger tbody tr:nth-child(even) {background:#f5fdfc}\n.ledger tbody tr:hover {background:#eafcfa}\n.ledger-person {display:flex;align-items:center;gap:9px;min-width:115px}\n.ledger-index {\n  width:31px;height:31px;border-radius:9px;background:var(--blue-soft);color:var(--blue);\n  display:grid;place-items:center;flex:none;font:700 12px/1 HASMalayalam,sans-serif;\n}\n.ledger-person b {display:block;color:var(--navy)}\n.ledger-person small,.ledger-detail {font-size:12px;color:var(--muted)}\n.ledger-amount {font-weight:700;color:var(--navy);white-space:nowrap}\n.report-cover {\n  position:relative;overflow:hidden;border-radius:16px;padding:17px 20px;\n  background:linear-gradient(110deg,#18524c,#319187);color:white;\n  border:1px solid #41847d;box-shadow:0 5px 15px #182c521c;\n}\n.report-cover:after {\n  content:"";position:absolute;right:-18px;top:-46px;width:135px;height:135px;\n  border:1px solid #eac48966;border-radius:50%;box-shadow:0 0 0 16px #eac48918,0 0 0 32px #eac48910;\n  pointer-events:none;\n}\n.report-cover .report-kicker {color:#f0cf96;font:700 12px/1.6 HASMalayalam,"Nirmala UI",sans-serif}\n.report-cover h2 {color:white;font:700 23px/1.6 HASMalayalam,"Nirmala UI",sans-serif;margin:0}\n.report-cover p {color:#dcfaf7;font:13px/1.7 HASMalayalam,"Nirmala UI",sans-serif;margin:0}\n.report-preview {\n  border-left:3px solid var(--copper);padding:10px 14px;background:#fffaf3;border-radius:9px;\n  font:600 13px/1.7 HASMalayalam,"Nirmala UI",sans-serif;color:var(--ink);\n}\n.st-key-report_filters {\n  background:#fff;border:1px solid var(--line)!important;border-radius:16px!important;\n  box-shadow:0 3px 12px #182c520a;\n}\n[data-tag] {background:var(--blue-soft)!important;color:var(--navy)!important;border-radius:8px!important}\n[data-tag] button {color:var(--navy)!important;background:transparent!important}\n[data-testid="stDownloadButton"] button {background:var(--blue);color:white;border-color:var(--blue)}\n[data-testid="stDownloadButton"] button:hover {background:var(--navy);color:white}\n@media(max-width:960px) {\n  .recipientgrid {grid-template-columns:repeat(2,minmax(0,1fr))}\n  .schedule-grid {grid-template-columns:repeat(2,minmax(0,1fr))}\n}\n@media(max-width:600px) {\n  [data-testid="stMainBlockContainer"],.block-container {padding:.65rem .75rem 1.25rem!important}\n  .masthead {padding:14px 13px;gap:10px;border-radius:15px}\n  .emblem {width:44px;height:44px;font-size:29px}\n  .mastcopy h1 {font-size:19px;line-height:1.5}\n  .mastcopy p,.mastcopy .longbrand {display:none}\n  .masthead::after {width:24%;opacity:.13}\n  .masthead .pattern {width:27%;opacity:.2}\n  .statsgrid {gap:8px;grid-template-columns:repeat(2,minmax(0,1fr))}\n  .stat {padding:10px 11px}\n  .value {font-size:24px}\n  .label,.muted {font-size:12px}\n  .recipientgrid,.nextgrid,.schedule-grid {grid-template-columns:1fr}\n  .roster {padding:5px 10px}\n  .dashgrid {grid-template-columns:1fr;gap:9px}\n  .dashpanel {padding:12px}\n  .donut {width:66px;height:66px}\n  .donutinside {width:48px;height:48px;font-size:17px}\n  .donutrow {gap:10px}\n  .ledger-frame {border:0;background:transparent;box-shadow:none;overflow:visible}\n  .ledger,.ledger tbody,.ledger tr,.ledger td {display:block;width:100%}\n  .ledger thead {position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}\n  .ledger tbody tr {\n    margin:0 0 10px;background:#fff!important;border:1px solid var(--line);\n    border-radius:13px;overflow:hidden;box-shadow:0 2px 8px #182c5209;padding:4px 11px;\n  }\n  .ledger td {padding:6px 0;border-top:1px solid #e7f5f4;white-space:normal}\n  .ledger td:first-child {border:0;padding:8px 0}\n  .ledger td:not(:first-child) {display:flex;align-items:baseline;justify-content:space-between;gap:8px}\n  .ledger td:not(:first-child):before {\n    content:attr(data-label);font-size:11px;color:var(--muted);font-weight:600;flex:none;\n  }\n  .report-cover {padding:12px 14px}\n  .report-cover h2 {font-size:19px}\n  [data-testid="stHorizontalBlock"] {flex-wrap:wrap;gap:.5rem}\n  [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {\n    flex:1 1 100%!important;min-width:100%!important;\n  }\n}\n@media(prefers-reduced-motion:reduce) {* {transition:none!important;animation:none!important}}\n.brand-strip {display:flex;align-items:center;gap:10px;padding:2px 2px 5px;color:var(--navy)}\n.brand-strip .emblem {width:42px;height:42px;font-size:28px}\n.brand-name {font:700 16px/1.5 HASMalayalam,"Nirmala UI",sans-serif}\n.brand-sub {font:12px/1.5 HASMalayalam,"Nirmala UI",sans-serif;color:var(--muted)}\n.page-cover {\n position:relative;overflow:hidden;display:flex;align-items:center;gap:14px;\n padding:15px 20px;border-radius:16px;background:linear-gradient(110deg,#18524c,#297c74);\n border:1px solid #40827b;color:#fff;box-shadow:0 4px 15px #182c521c;\n}\n.page-cover:after {\n content:"";position:absolute;right:0;top:0;bottom:0;width:32%;pointer-events:none;\n background-image:url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'64\' height=\'64\' viewBox=\'0 0 64 64\'%3E%3Cpath fill=\'none\' stroke=\'%23eac489\' stroke-width=\'1\' d=\'M32 3 39 20 57 7 44 25 61 32 44 39 57 57 39 44 32 61 25 44 7 57 20 39 3 32 20 25 7 7 25 20Z\'/%3E%3C/svg%3E");\n opacity:.3;mask-image:linear-gradient(to right,transparent,#000 50%);\n}\n.cover-icon .tile-emblem {width:46px;height:46px;background:#387e77;color:#f4ce90}\n.cover-icon .tile-emblem:before {width:24px;height:24px}\n.cover-copy {position:relative;min-width:0;z-index:1}\n.cover-copy h1 {font:700 clamp(20px,2.4vw,30px)/1.5 HASMalayalam,"Nirmala UI",sans-serif;color:#fff;margin:0}\n.cover-copy p {font:13px/1.7 HASMalayalam,"Nirmala UI",sans-serif;color:#e0fbf8;margin:0}\n.cover-kicker {font:700 11px/1.5 HASMalayalam,"Nirmala UI",sans-serif;color:#f1cf94}\n.period-chip {display:inline-block;padding:4px 10px;border:1px solid #d9f0ee;border-radius:20px;background:#e9fbf9;color:#267069;font:600 12px/1.6 HASMalayalam,sans-serif}\n[data-testid="stAppViewContainer"],[data-testid="stMain"] {color-scheme:light}\n[data-testid="stSelectbox"] [data-baseweb="select"] > div,\n[data-testid="stMultiSelect"] [data-baseweb="select"] > div,\n[data-testid="stTextInput"] input,[data-testid="stNumberInput"] input,\n[data-testid="stDateInput"] input {background:#fff!important;color:#20524d!important;border-color:#b8dfdb!important}\n[data-baseweb="select"] input,[data-baseweb="select"] span,\n[data-testid="stTextInput"] input,[data-testid="stWidgetLabel"] p,\n[data-testid="stCheckbox"] label p {color:#20524d!important}\n[data-baseweb="select"] input::placeholder,[data-testid="stTextInput"] input::placeholder {color:#588480!important;opacity:1}\n[data-baseweb="popover"],[data-baseweb="menu"],[role="listbox"] {background:#fff!important;color:#20524d!important;color-scheme:light}\n[role="option"] {background:#fff!important;color:#20524d!important}\n[role="option"]:hover,[role="option"][aria-selected="true"] {background:#e1faf8!important;color:#18524c!important}\n[data-testid="stCheckbox"] label {color:#20524d!important}\ninput[type="checkbox"] {accent-color:#31a599}\n[role="checkbox"] {border-color:#60a8a1!important}\n[role="checkbox"][aria-checked="true"] {background:#31a599!important;color:white!important}\n[data-testid="stLinkButton"] a {background:#17634f!important;color:white!important;border:1px solid #17634f!important;border-radius:10px}\n[data-testid="stLinkButton"] a p {color:white!important}\n@keyframes has-reveal {from {opacity:.78;transform:translateY(5px)} to {opacity:1;transform:translateY(0)}}\n@keyframes has-progress {from {transform:scaleX(.05)} to {transform:scaleX(1)}}\n.stat,.rcard,.schedule-card,.reminder-card,.ledger-frame,.dashpanel,.page-cover {\n animation:has-reveal .38s ease-out both;\n}\n.stat:nth-child(2),.rcard:nth-child(2),.schedule-card:nth-child(2) {animation-delay:.045s}\n.stat:nth-child(3),.rcard:nth-child(3),.schedule-card:nth-child(3) {animation-delay:.09s}\n.stat:nth-child(4) {animation-delay:.13s}\n.progress i {transform-origin:left;animation:has-progress .65s ease-out both}\n@media(max-width:600px) {\n .brand-strip .emblem {width:34px;height:34px;font-size:23px}\n .brand-name {font-size:14px}\n .page-cover {padding:11px 12px;gap:9px;border-radius:13px}\n .cover-icon .tile-emblem {width:34px;height:34px}\n .cover-icon .tile-emblem:before {width:18px;height:18px}\n .cover-copy h1 {font-size:19px}\n .cover-copy p {font-size:12px}\n}\n@media(prefers-reduced-motion:reduce) {* {transition:none!important;animation:none!important}}\n.strip-name {font:700 16px/1.4 HASMalayalam,"Nirmala UI",sans-serif;color:var(--navy)}\n.strip-caption {font:12px/1.5 HASMalayalam,"Nirmala UI",sans-serif;color:var(--muted)}\n.period-chip .tile-emblem {width:18px;height:18px;vertical-align:middle;margin-right:6px}\n.period-chip .tile-emblem:before {width:11px;height:11px}\n.reminder-copy {padding:9px 0;color:var(--ink);font:14px/1.8 HASMalayalam,"Nirmala UI",sans-serif}\n[class*="st-key-reminder_card_"] {background:#fff;border-color:var(--line)!important;border-radius:15px!important}\n/* Keep widgets legible on dark operating systems and in portal menus. */\n:root,html,body {color-scheme:light!important}\n[data-testid="stApp"],[data-testid="stAppViewContainer"],[data-testid="stMain"] {\n color-scheme:light!important;background-color:#f3fbfa;color:#20524d;\n}\n[data-testid="stRadio"] label,[data-testid="stRadio"] label p,\n[data-testid="stRadio"] [role="radiogroup"],[data-testid="stCheckbox"] label,\n[data-testid="stCheckbox"] label p {color:#20524d!important}\n[data-testid="stRadio"] label > div:first-child,\n[data-testid="stCheckbox"] label > div:first-child {\n background:#fff!important;border-color:#60a8a1!important;\n}\n[data-testid="stRadio"] label:has(input:checked) > div:first-child,\n[data-testid="stCheckbox"] label:has(input:checked) > div:first-child {\n background:#31a599!important;border-color:#31a599!important;\n}\n[data-baseweb="select"],[data-baseweb="popover"],[data-baseweb="menu"],\n[role="listbox"],[role="option"] {color-scheme:light!important;color:#20524d!important}\n[data-baseweb="select"] > div,[data-baseweb="select"] input {\n background-color:#fff!important;color:#20524d!important;\n}\n[data-baseweb="select"] [data-tag] {background:#dcfaf7!important;color:#20524d!important}\n[data-baseweb="select"] [data-tag] * {color:#20524d!important}\n[role="option"] * {color:inherit!important}\n[data-testid="stLinkButton"] a,[data-testid="stDownloadButton"] button {\n background:linear-gradient(110deg,#24746c,#31a599)!important;\n border:1px solid #31a599!important;color:#fff!important;border-radius:11px!important;\n box-shadow:0 3px 9px #182c5220;\n transition:box-shadow .2s ease,transform .2s ease;\n}\n[data-testid="stLinkButton"] a *,[data-testid="stDownloadButton"] button * {color:#fff!important}\n[data-testid="stLinkButton"] a:hover,[data-testid="stDownloadButton"] button:hover {\n box-shadow:0 5px 13px #182c5230;transform:translateY(-1px);\n}\n.stat {background:linear-gradient(135deg,#fff 25%,#edfffd 100%)}\n.stat.gold {background:linear-gradient(135deg,#fffaf3,#ffedcf)}\n.stat:nth-child(2) {background:linear-gradient(135deg,#fff,#e5f4ee)}\n.stat:nth-child(4) {background:linear-gradient(135deg,#fff,#eafbf9)}\n.dashpanel,.rcard,.schedule-card {background:linear-gradient(145deg,#fff 45%,#f2fffe)}\n.receipt-heading {margin-top:13px;border-top:1px solid #dcf0ee;padding-top:10px;\n color:#18524c;font-weight:700;font-size:14px}\n.receipt-line {padding:7px 0;border-bottom:1px solid #e2f3f1;font-size:13px;color:#20524d}\n.receipt-line b,.receipt-line span,.receipt-line small {display:block}\n.receipt-line span,.receipt-line small {color:#588480}\n.reminder-copy {white-space:pre-line;direction:plaintext}\n@keyframes has-fade-in {from {opacity:.88} to {opacity:1}}\n[data-testid="stMainBlockContainer"] {animation:has-fade-in .32s ease-out}\n@media(prefers-reduced-motion:reduce) {* {transition:none!important;animation:none!important}}\n.dashboard-main {\n display:grid;grid-template-columns:minmax(0,1.12fr) minmax(0,.9fr) minmax(0,1fr);\n gap:12px;align-items:stretch;\n}\n.main-tile {min-width:0;padding:13px 15px}\n.main-tile h2 {display:flex;align-items:center;gap:8px;font-size:17px;margin:0 0 9px}\n.main-tile h2 .tile-emblem {width:28px;height:28px}\n.main-tile h2 .tile-emblem:before {width:16px;height:16px}\n.main-tile .rosterrow {padding:6px 0;gap:7px}\n.main-tile .initial {width:27px;height:27px;border-radius:8px;font-size:12px}\n.main-tile .rostername {font-size:13px}\n.main-tile .tag {padding:3px 6px;font-size:10px}\n.main-tile .receipt-line:first-of-type {padding-top:2px}\n.main-tile .donut {width:76px;height:76px}\n.main-tile .donutinside {width:56px;height:56px;font-size:18px}\n.tile-more summary {cursor:pointer;color:#31a599;font-size:12px;font-weight:600;padding:7px 0}\n.tile-more summary:focus-visible {outline:2px solid #31a599;outline-offset:2px}\n@media(max-width:900px) {\n .dashboard-main {grid-template-columns:repeat(2,minmax(0,1fr))}\n .dashboard-main .main-tile:last-child {grid-column:1 / -1}\n}\n@media(max-width:600px) {\n .dashboard-main {grid-template-columns:1fr;gap:8px}\n .dashboard-main .main-tile:last-child {grid-column:auto}\n .main-tile {padding:10px 12px}\n .main-tile h2 {font-size:16px;margin-bottom:6px}\n}\n.outstanding-scroll {max-height:300px;overflow-y:auto;overscroll-behavior:contain;padding-right:4px}\n.outstanding-scroll .rosterrow {padding:7px 0}\n.outstanding-scroll .rostername {font-size:13px}\n.outstanding-scroll .muted {font-size:12px}\n@media(max-width:600px) {\n .outstanding-scroll {max-height:245px}\n}\n'
+
+
+def render_style():
+    font_data = base64.b64encode(FONT.read_bytes()).decode("ascii") if FONT.exists() else ""
+    st.html("<style>" + THEME_CSS.replace("FONT_DATA", font_data) + icon_css() + "</style>")
+
+
+def html_block(value):
+    st.html(value)
+
+
+def masthead():
+    html_block(
+        '<header class="brand-strip">'
+        '<div class="emblem" aria-label="HAS അറബി ചിഹ്നം">هـ</div>'
+        '<div><div class="strip-name">HAS</div><div class="strip-caption">ജിസിസി സഹായ പദ്ധതി</div></div></header>'
+    )
+
+
+def page_banner(page):
+    titles = ("ജിസിസി സപ്പോർട്ട് ലിസ്റ്റ്", "മാസാന്ത സംഭാവന പട്ടിക",
+              "സ്വീകർത്താക്കളുടെ കണക്ക്", "വരാനിരിക്കുന്ന ഊഴങ്ങൾ",
+              "സംഭാവന റിമൈൻഡറുകൾ", "കമ്മിറ്റി റിപ്പോർട്ടുകൾ (Committee Reports)")
+    descriptions = ("മാസാന്ത സംഭാവനകളും സഹായ വിതരണവും ഒരിടത്ത്.",
+                    "സംഭാവന നൽകിയവരും തുകയും പേയ്മെന്റ് നിലയും.",
+                    "ഓരോ സ്വീകർത്താവിന്റെയും തുകയും സംഭാവനയുടെ ഉറവിടവും.",
+                    "അടുത്ത മാസങ്ങളിൽ സംഭാവന നൽകേണ്ട വ്യക്തികൾ.",
+                    "നൽകാനുള്ളവർക്കുള്ള സന്ദേശവും വാട്ട്സ്ആപ്പ് ലിങ്കും.",
+                    "കാലയളവും വ്യക്തികളും തിരഞ്ഞെടുത്ത് പ്രിന്റിനുള്ള റിപ്പോർട്ട് തയ്യാറാക്കുക.")
+    icons = ("mosque", "people", "wallet", "calendar", "clock", "report")
+    i = NAV.index(page)
+    html_block(f'<section class="page-cover"><div class="cover-icon">{ornament(icons[i])}</div>'
+               f'<div class="cover-copy"><div class="cover-kicker">HAS · സഹായ പദ്ധതി</div>'
+               f'<h1>{titles[i]}</h1><p>{descriptions[i]}</p></div></section>')
+
+
+def overview_panels(rows, outstanding):
+    received, pending = totals(rows)
+    paid_rows = [r for r in rows if r["paid"]]
+    pct = round(100 * len(paid_rows) / len(rows)) if rows else 0
+
+    def compact_list(items, empty, limit=3):
+        if not items:
+            return f'<div class="muted">{empty}</div>'
+        visible = "".join(items[:limit])
+        if len(items) > limit:
+            visible += (f'<details class="tile-more"><summary>കൂടുതൽ ({len(items)-limit})</summary>'
+                        + "".join(items[limit:]) + '</details>')
+        return visible
+
+    people = []
+    for name, items in grouped(outstanding, "name").items():
+        months = ", ".join(month_label(r["month"]) for r in sorted(items, key=lambda r: r["month"]))
+        people.append(
+            '<div class="rosterrow"><div class="rostername">'
+            f'{escape(name)}<div class="muted">{escape(months)}</div>'
+            f'<div class="muted">{money(sum(r["amount"] for r in items))}</div></div></div>'
+        )
+    roster = ("<div class=\"outstanding-scroll\">" + "".join(people) + "</div>") if people else (
+        '<div class="muted">ഇന്നുവരെ കുടിശ്ശികയില്ല.</div>')
+    receipt_items = [
+        '<div class="receipt-line">'
+        f'<b>{escape(r["recipient"] or "സ്വീകർത്താവ് രേഖപ്പെടുത്തിയിട്ടില്ല")}</b>'
+        f'<span>{money(r["amount"])} · {escape(r["date"] or "തീയതി രേഖപ്പെടുത്തിയിട്ടില്ല")}</span>'
+        f'<small>സംഭാവന · {escape(r["name"])}</small></div>'
+        for r in paid_rows
+    ]
+    receipts = compact_list(receipt_items, "ലഭിച്ച പേയ്മെന്റുകൾ രേഖപ്പെടുത്തിയിട്ടില്ല.")
+    html_block(
+        '<div class="dashboard-main">'
+        '<section class="dashpanel main-tile"><h2>' + ornament("people") + 'സംഭാവന നൽകേണ്ടവർ</h2>'
+        + '<div class="muted">ഇന്നുവരെയുള്ള കുടിശ്ശിക</div>' + roster + '</section>'
+        '<section class="dashpanel main-tile"><h2>' + ornament("check") + 'പേയ്മെന്റ് പുരോഗതി</h2>'
+        '<div class="donutrow">'
+        f'<div class="donut" style="background:conic-gradient(#31a599 {pct}%,#e4f5f3 0)">'
+        f'<div class="donutinside">{pct}%</div></div>'
+        '<div><div class="legendline"><i class="legenddot"></i>'
+        f'{PAID} · {len(paid_rows)}</div><div class="legendline"><i class="legenddot wait"></i>'
+        f'{PENDING} · {len(rows)-len(paid_rows)}</div></div></div>'
+        f'<div class="muted">ലഭിച്ചത് · {money(received)}</div>'
+        f'<div class="muted">നൽകാനുള്ളത് · {money(pending)}</div></section>'
+        '<section class="dashpanel main-tile"><h2>' + ornament("wallet") + 'പണം സ്വീകരിച്ചവർ</h2>'
+        + receipts + '</section></div>'
+    )
+
+
+def icon_paths():
+    return {
+        "star": '<path d="M12 2l2.8 5.2L20.5 4l-3.2 5.7L22 12l-4.7 2.3 3.2 5.7-5.7-3.2L12 22l-2.8-5.2L3.5 20l3.2-5.7L2 12l4.7-2.3L3.5 4l5.7 3.2z"/>',
+        "people": '<circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5"/>',
+        "wallet": '<rect x="3" y="5" width="18" height="15" rx="3"/><path d="M3 8V6a3 3 0 0 1 3-3h12m3 9h-6v4h6"/>',
+        "clock": '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/>',
+        "check": '<circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/>',
+        "calendar": '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v5m10-5v5M3 10h18m-13 5h3m3 0h3"/>',
+        "mosque": '<path d="M3 21h18M6 21v-8h12v8M7 13c0-4 3-5 5-8 2 3 5 4 5 8M12 5V2m-2 19v-4q2-3 4 0v4"/>',
+        "report": '<path d="M6 3h9l4 4v14H6zM14 3v5h5M9 12h7M9 16h7"/>',
+    }
+
+
+def icon_css():
+    rules = []
+    for kind, path in icon_paths().items():
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+               'stroke="black" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">'
+               + path + '</svg>')
+        rules.append('.emblem-' + kind + '{--emblem:url("data:image/svg+xml,' + quote(svg, safe="") + '")}')
+    return "".join(rules)
+
+
+def ornament(kind="star"):
+    kind = kind if kind in icon_paths() else "star"
+    return f'<span class="tile-emblem emblem-{kind}" aria-hidden="true"></span>'
+
+
+def section(title, caption=""):
+    html_block(f'<div class="sectiontitle">{ornament()}{escape(title)}</div>'
+               + (f'<div class="muted">{escape(caption)}</div>' if caption else ""))
+
+
+def stat_cards(items):
+    icons = {"സംഭാവന നൽകേണ്ടവർ": "people", "ലഭിച്ച തുക": "wallet",
+             "നൽകാനുള്ള തുക": "clock", "നൽകിയവർ": "check", "രേഖകൾ": "report",
+             "നൽകാനുള്ളത്": "clock", "മാസങ്ങൾ": "calendar"}
+    html_block('<div class="statsgrid">' + "".join(
+        f'<div class="stat {"gold" if gold else ""}"><div class="stat-head">'
+        f'<div class="label">{escape(title)}</div>{ornament(icons.get(title, "star"))}</div>'
+        f'<div class="value">{escape(str(value))}</div><div class="muted">{escape(note)}</div></div>'
+        for title, value, note, gold in items) + '</div>')
+
+
+def recipient_cards(rows):
+    groups = grouped([r for r in rows if r["recipient"]], "recipient")
+    if not groups:
+        st.info("സ്വീകർത്താവിനെ രേഖപ്പെടുത്തിയിട്ടില്ല.")
+        return
+    cards = []
+    for name, items in groups.items():
+        received, pending = totals(items)
+        sources = "".join(
+            f'<div class="person"><b>{escape(r["name"])}</b> · {money(r["amount"])}'
+            f' · {PAID if r["paid"] else PENDING} · {month_label(r["month"])}'
+            + (f' · റഫറൻസ് {escape(r["reference"])}' if r["reference"] else "") + '</div>'
+            for r in items)
+        cards.append(f'<div class="rcard"><div class="stat-head"><div class="label">{escape(name)}</div>'
+                     f'{ornament("mosque")}</div>'
+                     f'<div class="value">{money(received)}</div><div class="muted">ലഭിച്ചതായി രേഖപ്പെടുത്തിയ തുക</div>'
+                     f'<div class="muted">നൽകാനുള്ളത് · {money(pending)}</div>{sources}</div>')
+    html_block('<div class="recipientgrid">' + "".join(cards) + '</div>')
+
+
+def schedule_cards(months):
+    if not months:
+        st.info("വരാനിരിക്കുന്ന മാസങ്ങളുടെ രേഖകളില്ല.")
+        return
+    cards = []
+    for month, items in months.items():
+        people = "".join(
+            f'<div class="schedule-person"><b>{escape(r["name"])}</b>'
+            f'<span>{money(r["amount"])}</span></div>' for r in items
+        )
+        cards.append(
+            f'<article class="schedule-card"><div class="schedule-head">'
+            f'{ornament("calendar")}<b>{month_label(month)}</b></div>{people}'
+            f'<div class="schedule-total">ആകെ · {money(sum(r["amount"] for r in items))}</div></article>'
+        )
+    html_block('<div class="schedule-grid">' + "".join(cards) + '</div>')
+
+
+def table(rows, bilingual=False):
+    if not rows:
+        st.info("ഈ കാലയളവിൽ രേഖകളില്ല.")
+        return
+    body = []
+    for i, r in enumerate(rows, 1):
+        status = PAID if r["paid"] else PENDING
+        details = []
+        if r["date"]:
+            details.append("തീയതി · " + escape(r["date"]))
+        if r["reference"]:
+            details.append("റഫറൻസ് · " + escape(r["reference"]))
+        body.append(
+            '<tr><td data-label="വ്യക്തി"><div class="ledger-person">'
+            f'<span class="ledger-index">{i:02d}</span><div><b>{escape(r["name"])}</b>'
+            f'<small>{month_label(r["month"])}</small></div></div></td>'
+            f'<td data-label="തുക" class="ledger-amount">{money(r["amount"])}</td>'
+            f'<td data-label="നില"><span class="tag {"" if r["paid"] else "wait"}">{status}</span></td>'
+            f'<td data-label="സ്വീകർത്താവ്">{escape(r["recipient"]) or "—"}</td>'
+            '<td data-label="തീയതി / റഫറൻസ്" class="ledger-detail">'
+            + ("<br>".join(details) or "—") + '</td></tr>'
+        )
+    headings = ("സംഭാവന നൽകിയ വ്യക്തി", "തുക", "നില", "സ്വീകർത്താവ്", "തീയതി / റഫറൻസ്")
+    english = ("Contributor", "Amount", "Status", "Recipient", "Date / Reference")
+    headers = "".join(
+        '<th scope="col">' + escape(label) +
+        (f'<br><small>{escape(english[i])}</small>' if bilingual else "") + '</th>'
+        for i, label in enumerate(headings)
+    )
+    html_block('<div class="ledger-frame"><table class="ledger"><thead><tr>' + headers +
+               '</tr></thead><tbody>' + "".join(body) + '</tbody></table></div>')
+
+
+
+def report_builder(records):
+    with st.container(border=True, key="report_filters"):
+        section("റിപ്പോർട്ട് ക്രമീകരണം (Report Settings)")
+        kind = st.selectbox("റിപ്പോർട്ടിന്റെ ഇനം", REPORTS, format_func=report_label)
+        start, end, period_name = period_filter(records, "report_period")
+        statuses = st.multiselect("പേയ്മെന്റ് നില", [PAID, PENDING], default=[PAID, PENDING], placeholder="നില തിരഞ്ഞെടുക്കുക")
+        in_period = [r for r in records if start <= r["month"] <= end]
+        people = sorted({r["name"] for r in in_period})
+        recipients = sorted({r["recipient"] for r in in_period if r["recipient"]})
+        chosen_people = st.multiselect("സംഭാവന നൽകിയവർ · എല്ലാം വേണമെങ്കിൽ ഒഴിച്ചിടുക", people, placeholder="പേര് തിരഞ്ഞെടുക്കുക")
+        chosen_recipients = st.multiselect("സ്വീകർത്താക്കൾ · എല്ലാം വേണമെങ്കിൽ ഒഴിച്ചിടുക", recipients, placeholder="സ്വീകർത്താവിനെ തിരഞ്ഞെടുക്കുക")
+    rows = [r for r in in_period if (PAID if r["paid"] else PENDING) in statuses
+            and (not chosen_people or r["name"] in chosen_people)
+            and (not chosen_recipients or r["recipient"] in chosen_recipients)]
+    if kind == REPORTS[3]:
+        rows = [r for r in rows if r["paid"]]
+    elif kind == REPORTS[4]:
+        rows = [r for r in rows if not r["paid"]]
+    elif kind == REPORTS[5]:
+        rows = [r for r in rows if r["month"] > local_month()]
+    received, pending = totals(rows)
+    stat_cards([("രേഖകൾ", len(rows), "തിരഞ്ഞെടുത്തവ", False),
+                ("ലഭിച്ച തുക", money(received), "നൽകിയവ", False),
+                ("നൽകാനുള്ളത്", money(pending), "കുടിശ്ശിക", True),
+                ("മാസങ്ങൾ", len({r["month"] for r in rows}), "റിപ്പോർട്ടിൽ", False)])
+    if not rows:
+        st.info("ഈ ഫിൽട്ടറുകൾക്ക് രേഖകളില്ല.")
+        return
+    filters = [f"കാലയളവ് · {period_name}",
+               "നില · " + (", ".join(statuses) or "ഒന്നുമില്ല"),
+               "സംഭാവന നൽകിയവർ · " + (", ".join(chosen_people) or "എല്ലാവരും"),
+               "സ്വീകർത്താക്കൾ · " + (", ".join(chosen_recipients) or "എല്ലാവരും")]
+    if FONT.exists():
+        st.download_button("പ്രിന്റിനുള്ള PDF ഡൗൺലോഡ് ചെയ്യുക", make_pdf(kind, rows, filters),
+                           file_name="HAS-report.pdf", mime="application/pdf",
+                           width="stretch", type="primary", icon=":material/picture_as_pdf:")
+        st.caption("PDF തുറന്ന് പ്രിന്റ് ചെയ്യാം. തിരഞ്ഞെടുത്ത എല്ലാ രേഖകളും PDF-ൽ ഉൾപ്പെടും.")
+    else:
+        st.error("PDF ഫോണ്ട് ഫയൽ ലഭ്യമല്ല. NotoSansMalayalam-Regular.ttf ആപ്പിനൊപ്പം ചേർക്കുക.")
+    recipient_summary_view(rows)
+    with st.expander("റിപ്പോർട്ട് പ്രിവ്യൂ (Report Preview)", expanded=True):
+        html_block(f'<div class="report-preview">{escape(report_label(kind))}<br>'
+                   f'{escape(period_name)} · {len(rows)} രേഖകൾ</div>')
+        table(rows, bilingual=True)
+
+
+@st.fragment(run_every="60s")
+def dashboard():
+    masthead()
+    try:
+        sheet_url = os.getenv("GCC_SHEET_URL", SHEET_URL).strip()
+        if not sheet_url:
+            st.info("ഈ പദ്ധതിയുടെ പ്രസിദ്ധീകരിച്ച Google Sheet CSV ലിങ്ക് GCC_SHEET_URL ആയി ക്രമീകരിക്കുക.")
+            return
+        records = fetch_records(sheet_url)
+    except requests.HTTPError as exc:
+        st.error(f"ഷീറ്റ് ലഭ്യമല്ല. പ്രതികരണ കോഡ് {exc.response.status_code}.")
+        return
+    except requests.RequestException:
+        st.error("ഗൂഗിൾ ഷീറ്റുമായി ബന്ധിപ്പിക്കാനായില്ല. അടുത്ത മിനിറ്റിൽ വീണ്ടും ശ്രമിക്കും.")
+        return
+    except (UnicodeError, ValueError) as exc:
+        st.error(str(exc))
+        return
+
+    with st.container(key="has_top_menu"):
+        page = st.pills("വിഭാഗം", NAV, default=NAV[0], selection_mode="single",
+                        required=True, format_func=nav_label, label_visibility="collapsed",
+                        key="has_page_v3", width="stretch", wrap=False)
+    page_banner(page)
+    if page in (NAV[0], NAV[1], NAV[2], NAV[4]):
+        start, end, period_name = period_filter(records, "dashboard_period")
+        rows = [r for r in records if start <= r["month"] <= end]
+    else:
+        rows, period_name = [], month_label(local_month())
+    received, pending = totals(rows)
+    paid_count = sum(r["paid"] for r in rows)
+
+    if page == NAV[0]:
+        html_block(f'<div class="period-chip">{ornament("calendar")}{escape(period_name)}</div>')
+        st.caption(f"മാസാന്ത ലക്ഷ്യം · {MONTHLY_MEMBERS} അംഗങ്ങൾ × {money(MONTHLY_AMOUNT)} = {money(MONTHLY_MEMBERS * MONTHLY_AMOUNT)}")
+        outstanding = [r for r in records if not r["paid"] and r["month"] <= local_month()]
+        overview_panels(rows, outstanding)
+        stat_cards([("സംഭാവന നൽകേണ്ടവർ", len(rows), period_name, False),
+                    ("ലഭിച്ച തുക", money(received), "നൽകിയ സംഭാവന", False),
+                    ("നൽകാനുള്ള തുക", money(pending), "കുടിശ്ശിക", True),
+                    ("നൽകിയവർ", f"{paid_count}/{len(rows)}", "പേയ്മെന്റ് നില", False)])
+        section("സ്വീകർത്താക്കളുടെ കണക്ക്", "ഈ മാസത്തെ തുകയും സംഭാവനയുടെ ഉറവിടവും.")
+        recipient_cards(rows)
+        future = grouped([r for r in records if r["month"] > local_month()], "month")
+        section("വരാനിരിക്കുന്ന ഊഴങ്ങൾ", "അടുത്ത മൂന്ന് മാസങ്ങൾ")
+        if future:
+            schedule_cards(dict(list(future.items())[:3]))
+        else:
+            st.info("വരാനിരിക്കുന്ന മാസങ്ങളുടെ രേഖകളില്ല.")
+    elif page == NAV[1]:
+        html_block(f'<div class="period-chip">{ornament("calendar")}{escape(period_name)}</div>')
+        table(rows)
+    elif page == NAV[2]:
+        section("സ്വീകർത്താക്കളുടെ കണക്ക്", "ലഭിച്ച തുകയും നൽകിയ വ്യക്തിയും റഫറൻസും.")
+        scope = st.radio("കാലയളവ്", ("തിരഞ്ഞെടുത്ത മാസം", "എല്ലാ മാസങ്ങളും"), horizontal=True)
+        scope_rows = records if scope == "എല്ലാ മാസങ്ങളും" else rows
+        search = st.text_input("സ്വീകർത്താവിന്റെയോ സംഭാവന നൽകിയ വ്യക്തിയുടെയോ പേര് തിരയുക")
+        filtered = [r for r in scope_rows if not search or search.casefold() in
+                    (r["recipient"] + " " + r["name"]).casefold()]
+        recipient_cards(filtered)
+        with st.expander("സ്വീകർത്താവ് രേഖപ്പെടുത്താത്തവ"):
+            table([r for r in filtered if not r["recipient"]])
+    elif page == NAV[3]:
+        section("വരാനിരിക്കുന്ന ഊഴങ്ങൾ", "അടുത്ത മാസങ്ങളിൽ സംഭാവന നൽകേണ്ടവർ.")
+        future = [r for r in records if r["month"] > local_month()]
+        schedule_cards(grouped(future, "month"))
+    elif page == NAV[4]:
+        section("നൽകാനുള്ളവർ", "വാട്ട്സ്ആപ്പ് തുറന്ന് സന്ദേശം പരിശോധിച്ച ശേഷം അയയ്ക്കാം.")
+        pending_rows = [r for r in rows if not r["paid"]]
+        for i, r in enumerate(pending_rows):
+            with st.container(border=True, key=f"reminder_card_{i}"):
+                html_block(f'<div class="schedule-head">{ornament("clock")}<b>{escape(r["name"])}</b>'
+                           f'<span class="tag wait">{money(r["amount"])}</span></div>'
+                           f'<div class="reminder-copy">{escape(reminder_text(r))}</div>')
+                number = whatsapp_number(r["phone"])
+                if not number:
+                    entered = st.text_input("വാട്ട്സ്ആപ്പ് നമ്പർ · രാജ്യ കോഡ് ഉൾപ്പെടെ",
+                                            placeholder="+91…", key=f"reminder_phone_{r['month']}_{i}")
+                    number = whatsapp_number(entered)
+                    if not entered:
+                        st.caption("ഷീറ്റിലെ ഫോൺ നമ്പർ കോളത്തിൽ നമ്പർ ചേർക്കാം, അല്ലെങ്കിൽ ഇവിടെ നൽകാം.")
+                if number:
+                    st.link_button("വാട്ട്സ്ആപ്പിൽ ഓർമ്മിപ്പിക്കുക", whatsapp_link(number, r),
+                                   icon=":material/chat:", width="stretch")
+                elif entered:
+                    st.warning("രാജ്യ കോഡ് ഉൾപ്പെടുന്ന ശരിയായ നമ്പർ നൽകുക.")
+        if not pending_rows:
+            st.info("ഈ മാസത്തിൽ നൽകാനുള്ള രേഖകളില്ല.")
+    else:
+        report_builder(records)
+
+
+st.set_page_config(page_title="ജിസിസി സപ്പോർട്ട് ലിസ്റ്റ്", page_icon="🕌", layout="wide",
+                   initial_sidebar_state="collapsed")
+render_style()
+dashboard()
